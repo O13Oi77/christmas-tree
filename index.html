@@ -213,31 +213,46 @@ document.addEventListener('DOMContentLoaded',()=>{
   const KEY = 'starryTreePhotos.v1';
   const photos = [];
   let selected = -1;
-  let angle = 2.44;
+  let angle = 2.44, tilt = 0.18, zoom = 1;
   const pointers = new Set();
-  let downX = 0, downY = 0, lastX = 0, moved = 0, downAt = 0;
+  let downX = 0, downY = 0, lastX = 0, lastY = 0, downAt = 0;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const hasInspect = new URLSearchParams(location.search).has('inspect');
 
   treeCanvas.addEventListener('pointerdown', e => {
     pointers.add(e.pointerId);
-    downX = lastX = e.clientX; downY = e.clientY;
-    moved = 0; downAt = performance.now();
+    downX = lastX = e.clientX;
+    downY = lastY = e.clientY;
+    downAt = performance.now();
     selected = -1;
   }, true);
   treeCanvas.addEventListener('pointermove', e => {
-    if (!pointers.has(e.pointerId)) return;
+    if (!pointers.has(e.pointerId) || pointers.size > 1) return;
     angle -= 0.009 * (e.clientX - lastX);
+    tilt = clamp(tilt + 0.005 * (e.clientY - lastY), -0.1, 0.52);
     lastX = e.clientX;
+    lastY = e.clientY;
   }, true);
   const release = e => { pointers.delete(e.pointerId); };
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) treeCanvas.addEventListener(type, release, true);
+
+  treeCanvas.addEventListener('wheel', e => {
+    const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1);
+    zoom = clamp(zoom * Math.exp(clamp(0.0011 * -dy, -0.7, 0.7)), 0.74, 1.95);
+  }, { passive: true });
 
   window.addEventListener('keydown', e => {
     if (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable="true"]')) return;
     if (e.key === 'ArrowLeft') angle -= 0.15;
     else if (e.key === 'ArrowRight') angle += 0.15;
-    else if (e.key === '0') { angle = 2.44; }
+    else if (e.key === 'ArrowUp') tilt = clamp(tilt - 0.07, -0.1, 0.52);
+    else if (e.key === 'ArrowDown') tilt = clamp(tilt + 0.07, -0.1, 0.52);
+    else if (e.key === '+') zoom = clamp(zoom * 1.12, 0.74, 1.95);
+    else if (e.key === '-') zoom = clamp(zoom / 1.12, 0.74, 1.95);
+    else if (e.key === '0') { angle = 2.44; tilt = 0.18; zoom = 1; }
   }, true);
 
   treeCanvas.addEventListener('pointerup', e => {
@@ -431,32 +446,60 @@ document.addEventListener('DOMContentLoaded',()=>{
     if (!photos.length) { requestAnimationFrame(frame); return; }
 
     const n = photos.length;
-    const narrow = W < 760;
-    const density = n >= 10 ? 0.8 : n >= 8 ? 0.88 : 1;
-    const panel = document.getElementById('shaderPanel');
-    const panelW = panel && !panel.hidden && !narrow ? panel.offsetWidth + 36 : 0;
-    const availW = Math.max(240, W - panelW);
-    const cx = availW / 2;
-    const cy = H * (narrow ? 0.56 : 0.615);
-    const spread = n <= 3 ? 0.72 : n === 4 ? 0.82 : n <= 6 ? 0.92 : 1;
-    const rx = Math.min(availW * (narrow ? 0.365 : 0.355), H * 0.5) * (n >= 10 ? 1.04 : 1) * spread;
-    const ry = Math.min(H * (narrow ? 0.085 : 0.098), 84) * spread;
-    const base = Math.min(H * (narrow ? 0.125 : 0.148), narrow ? 118 : 146) * density;
+    const aspect = W / H;
+    const dist = 11.27 * Math.max(1, 0.67 / aspect) / zoom;
+    const cam = [
+      Math.sin(angle) * dist * Math.cos(tilt),
+      2.93 + dist * Math.sin(tilt),
+      Math.cos(angle) * dist * Math.cos(tilt)
+    ];
+    const fwd = norm([-cam[0], 2.93 - cam[1], -cam[2]]);
+    const right = norm(cross([0, 1, 0], fwd));
+    const up = cross(fwd, right);
+    const proj = p => {
+      const rx = p[0] - cam[0], ry = p[1] - cam[1], rz = p[2] - cam[2];
+      const depth = rx * fwd[0] + ry * fwd[1] + rz * fwd[2];
+      if (depth <= 0.6) return null;
+      const kx = 2.78 * (rx * right[0] + ry * right[1] + rz * right[2]) / (aspect * depth);
+      const ky = 2.78 * (rx * up[0] + ry * up[1] + rz * up[2]) / depth;
+      return { x: (0.5 + 0.5 * kx) * W, y: (0.5 - 0.5 * ky) * H, depth };
+    };
 
+    const treeH = 5.38;
     const items = photos.map((p, i) => {
-      const a = i * (Math.PI * 2 / n) - angle;
-      const depth = Math.cos(a);
-      return { p, i, a, depth, scale: 1 + 0.24 * depth };
-    }).sort((A, B) => A.depth - B.depth);
+      const frac = n === 1 ? 0.55 : 0.14 + 0.72 * (i / (n - 1));
+      const y = 0.5 + frac * 3.7;
+      const th = 2.1 + i * 2.3999;
+      const rad = (3.06 * Math.pow(Math.max(0, 1 - y / treeH), 1.08) + 0.15) * 0.78;
+      const base = [0.046 * Math.sin(1.51 * y) + Math.sin(th) * rad, y, 0.057 * Math.sin(1.26 * y + 1) - 0.048 + Math.cos(th) * rad];
+      const scr = proj(base);
+      const anchor = proj([base[0], base[1] + 0.78, base[2]]);
+      const cosA = Math.cos(th - angle);
+      const vis = clamp((cosA + 0.12) / 0.34, 0, 1);
+      return { img: p.img, i, scr, anchor, vis, cosA, depth: scr ? scr.depth : 0 };
+    }).sort((A, B) => (B.depth || 0) - (A.depth || 0));
 
     for (const it of items) {
-      const t = (it.depth + 1) / 2;
-      const x = cx + Math.sin(it.a) * rx;
-      const y = cy + Math.cos(it.a) * ry;
-      const w = base * 0.76 * it.scale;
-      const h = base * it.scale;
-      const tilt = ((it.i % 5) - 2) * 0.026 + Math.sin(it.a) * 0.02;
-      drawCard(it.p.img, x, y, w, h, tilt, 0.5 + 0.5 * t, Math.max(0, it.depth));
+      if (!it.scr || it.vis <= 0.02) continue;
+      const scale = 2.78 * (H / 2) / it.scr.depth;
+      const h = Math.min(0.74 * scale, H * 0.17);
+      const w = h * 0.74;
+      const x = it.scr.x;
+      const y = it.scr.y;
+      if (x < -w || x > W + w || y < -h || y > H + h) continue;
+
+      if (it.anchor && it.anchor.y < y - h * 0.5 - 8) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,229,176,' + (0.5 * it.vis).toFixed(3) + ')';
+        ctx.lineWidth = Math.max(1, w * 0.014);
+        ctx.beginPath();
+        ctx.moveTo(x, y - h * 0.5);
+        ctx.quadraticCurveTo(x + (it.anchor.x - x) * 0.2, y - h * 0.72, it.anchor.x, it.anchor.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawCard(it.img, x, y, w, h, ((it.i % 5) - 2) * 0.022, 0.16 + 0.84 * it.vis, Math.max(0, it.cosA));
       liveRects.push({ x, y, w, h, i: it.i });
     }
 
